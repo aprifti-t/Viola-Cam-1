@@ -1,0 +1,854 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Viola Cam</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+      font-family: 'Courier New', monospace;
+      color: #a855f7;
+    }
+    #start-screen {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 100vw;
+      height: 100vh;
+      position: absolute;
+      top: 0;
+      left: 0;
+      z-index: 10;
+    }
+    #start-screen h1 {
+      font-size: 2rem;
+      margin-bottom: 2rem;
+      text-shadow: 0 0 10px #a855f7;
+    }
+    #start-btn {
+      padding: 1rem 2rem;
+      font-size: 1.2rem;
+      background: transparent;
+      border: 2px solid #a855f7;
+      color: #a855f7;
+      cursor: pointer;
+      font-family: inherit;
+      text-transform: uppercase;
+      letter-spacing: 2px;
+      transition: all 0.3s;
+    }
+    #start-btn:hover {
+      background: #a855f7;
+      color: #000;
+      box-shadow: 0 0 20px #a855f7;
+    }
+    #video-hidden {
+      display: none;
+    }
+    #display-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      image-rendering: pixelated;
+      cursor: none;
+    }
+    #error-msg {
+      display: none;
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      text-align: center;
+      font-size: 1.2rem;
+      z-index: 20;
+    }
+    #info-overlay {
+      display: none;
+      position: absolute;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.8);
+      border: 1px solid #a855f7;
+      padding: 1rem 2rem;
+      font-size: 0.9rem;
+      z-index: 15;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="start-screen">
+    <h1>VIOLA CAM</h1>
+    <button id="start-btn">Attiva Webcam</button>
+  </div>
+  <div id="error-msg"></div>
+  <div id="info-overlay">Tap/click per nascondere • Viola Cam v1.0</div>
+  <video id="video-hidden" autoplay playsinline muted></video>
+  <canvas id="display-canvas"></canvas>
+
+  <script>
+    class VideoCapture {
+      constructor(videoElement) {
+        this.video = videoElement;
+        this.stream = null;
+        this.onError = null;
+        this.onSuccess = null;
+      }
+
+      async start() {
+        try {
+          const constraints = {
+            video: {
+              width: { ideal: 320 },
+              height: { ideal: 240 },
+              facingMode: 'user'
+            },
+            audio: false
+          };
+
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw new Error('Browser non compatibile. Usa Chrome, Firefox o Safari.');
+          }
+
+          this.stream = await navigator.mediaDevices.getUserMedia(constraints);
+          this.video.srcObject = this.stream;
+          await this.video.play();
+
+          if (this.onSuccess) this.onSuccess();
+        } catch (err) {
+          let msg = err.message;
+          if (err.name === 'NotAllowedError') {
+            msg = 'Abilita la webcam per continuare';
+          } else if (err.name === 'NotFoundError') {
+            msg = 'Nessuna webcam trovata';
+          }
+          if (this.onError) this.onError(msg);
+        }
+      }
+
+      stop() {
+        if (this.stream) {
+          this.stream.getTracks().forEach(track => track.stop());
+          this.stream = null;
+        }
+      }
+
+      get width() {
+        return this.video.videoWidth || 640;
+      }
+
+      get height() {
+        return this.video.videoHeight || 480;
+      }
+    }
+
+    // DOM elements
+    const startScreen = document.getElementById('start-screen');
+    const startBtn = document.getElementById('start-btn');
+    const errorMsg = document.getElementById('error-msg');
+    const videoEl = document.getElementById('video-hidden');
+
+    const videoCapture = new VideoCapture(videoEl);
+
+    // Initialize MediaPipe Face Mesh
+    const faceMesh = new FaceMesh({locateFile: (file) => {
+      return `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`;
+    }});
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: true,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    faceMesh.onResults((results) => {
+      if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+        window.latestFaceLandmarks = results.multiFaceLandmarks[0];
+      }
+    });
+
+    let isRunning = false;
+    let frameCount = 0;
+
+    let reconnectAttempts = 0;
+    const MAX_RECONNECT_ATTEMPTS = 5;
+    const RECONNECT_INTERVAL = 3000;
+
+    function scheduleReconnect() {
+      if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        errorMsg.textContent = 'Webcam disconnessa. Ricarica la pagina per riprovare.';
+        errorMsg.style.display = 'block';
+        return;
+      }
+
+      reconnectAttempts++;
+      console.log(`Reconnect attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
+
+      setTimeout(() => {
+        videoCapture.stop();
+        videoCapture.start();
+      }, RECONNECT_INTERVAL);
+    }
+
+    // Monitor video element for ended/errors
+    videoEl.addEventListener('ended', () => {
+      console.log('Video stream ended');
+      isRunning = false;
+      scheduleReconnect();
+    });
+
+    videoEl.addEventListener('error', (e) => {
+      console.log('Video error:', e);
+      isRunning = false;
+      scheduleReconnect();
+    });
+
+    videoCapture.onError = (msg) => {
+      errorMsg.textContent = msg;
+      errorMsg.style.display = 'block';
+      startBtn.disabled = false;
+      startBtn.textContent = 'Riprova';
+    };
+
+    videoCapture.onSuccess = () => {
+      startScreen.style.display = 'none';
+      errorMsg.style.display = 'none';
+      // Frame loop will start here in later tasks
+      console.log('Webcam active, resolution:', videoCapture.width, 'x', videoCapture.height);
+    };
+
+    startBtn.addEventListener('click', () => {
+      startBtn.disabled = true;
+      startBtn.textContent = 'Attendere...';
+      videoCapture.start();
+    });
+
+    // Canvas setup
+    const displayCanvas = document.getElementById('display-canvas');
+    const displayCtx = displayCanvas.getContext('2d');
+
+    let offscreenCanvas, offscreenCtx;
+    let frameBuffer = [];
+    const MAX_BUFFER_SIZE = 5;
+    let lastFrameTime = 0;
+    const TARGET_FPS = 30;
+    const FRAME_INTERVAL = 1000 / TARGET_FPS;
+
+    function resizeDisplay() {
+      displayCanvas.width = window.innerWidth;
+      displayCanvas.height = window.innerHeight;
+      displayCtx.imageSmoothingEnabled = false;
+    }
+
+    window.addEventListener('resize', resizeDisplay);
+    resizeDisplay();
+
+    function initOffscreen(width, height) {
+      // Force fixed low-res canvas for performance
+      offscreenCanvas = document.createElement('canvas');
+      offscreenCanvas.width = 320;
+      offscreenCanvas.height = 240;
+      offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
+    }
+
+    function updateFrameBuffer(imageData) {
+      frameBuffer.unshift(imageData);
+      if (frameBuffer.length > MAX_BUFFER_SIZE) {
+        frameBuffer.pop();
+      }
+    }
+
+    // Color conversion helpers
+    function rgbToHsl(r, g, b) {
+      r /= 255; g /= 255; b /= 255;
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      let h, s, l = (max + min) / 2;
+
+      if (max === min) {
+        h = s = 0;
+      } else {
+        const d = max - min;
+        s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+        switch (max) {
+          case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+          case g: h = (b - r) / d + 2; break;
+          case b: h = (r - g) / d + 4; break;
+        }
+        h /= 6;
+      }
+      return [h * 360, s * 100, l * 100];
+    }
+
+    function hslToRgb(h, s, l) {
+      h /= 360; s /= 100; l /= 100;
+      let r, g, b;
+      if (s === 0) {
+        r = g = b = l;
+      } else {
+        const hue2rgb = (p, q, t) => {
+          if (t < 0) t += 1;
+          if (t > 1) t -= 1;
+          if (t < 1/6) return p + (q - p) * 6 * t;
+          if (t < 1/2) return q;
+          if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+          return p;
+        };
+        const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        const p = 2 * l - q;
+        r = hue2rgb(p, q, h + 1/3);
+        g = hue2rgb(p, q, h);
+        b = hue2rgb(p, q, h - 1/3);
+      }
+      return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+    }
+
+    function toPurple(r, g, b) {
+      const [h, s, l] = rgbToHsl(r, g, b);
+      // Force hue to purple (270°), keep high saturation, preserve lightness
+      const newS = Math.min(100, Math.max(80, s));
+      return hslToRgb(270, newS, l);
+    }
+
+    function applyPurpleTint(imageData) {
+      const data = imageData.data;
+      for (let i = 0; i < data.length; i += 4) {
+        const [nr, ng, nb] = toPurple(data[i], data[i + 1], data[i + 2]);
+        data[i] = nr;
+        data[i + 1] = ng;
+        data[i + 2] = nb;
+        // Alpha stays as is
+      }
+    }
+
+    function getEyeCenter(landmarks, indices) {
+      let x = 0, y = 0;
+      for (const idx of indices) {
+        x += landmarks[idx].x;
+        y += landmarks[idx].y;
+      }
+      return { x: x / indices.length, y: y / indices.length };
+    }
+
+    class LaserBeam {
+      constructor(screenX, screenY, dirX, dirY, intensity) {
+        this.x = screenX;
+        this.y = screenY;
+        this.dirX = dirX;
+        this.dirY = dirY;
+        this.intensity = Math.min(1.0, Math.max(0.2, intensity));
+        this.life = 1.0;
+        this.framesAlive = 0;
+        this.maxFrames = 5;
+        this.maxLength = 40 + this.intensity * 60;
+      }
+
+      update() {
+        this.framesAlive++;
+        this.life = 1.0 - (this.framesAlive / this.maxFrames);
+        return this.life > 0;
+      }
+
+      render(ctx) {
+        if (this.life <= 0) return;
+
+        const endX = this.x + this.dirX * this.maxLength * this.life;
+        const endY = this.y + this.dirY * this.maxLength * this.life;
+        const alpha = this.life;
+
+        ctx.beginPath();
+        ctx.moveTo(this.x, this.y);
+        ctx.lineTo(endX, endY);
+        ctx.strokeStyle = `rgba(200, 150, 255, ${alpha})`;
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+      }
+    }
+
+    class LaserEyes {
+      constructor() {
+        this.beams = [];
+        this.previousLeft = null;
+        this.previousRight = null;
+        this.leftEyeIndices = [33, 133, 157, 158, 159, 160, 161, 162, 163];
+        this.rightEyeIndices = [362, 382, 384, 385, 386, 387, 388, 390, 398];
+        this.movementThreshold = 0.005;
+      }
+
+      update(landmarks, videoWidth, videoHeight) {
+        if (!landmarks) return;
+
+        const left = getEyeCenter(landmarks, this.leftEyeIndices);
+        const right = getEyeCenter(landmarks, this.rightEyeIndices);
+
+        const leftScreen = this.toScreen(left, videoWidth, videoHeight);
+        const rightScreen = this.toScreen(right, videoWidth, videoHeight);
+
+        if (this.previousLeft) {
+          const dx = left.x - this.previousLeft.x;
+          const dy = left.y - this.previousLeft.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist > this.movementThreshold) {
+            const dirLen = Math.sqrt(dx * dx + dy * dy) || 1;
+            this.spawnBeam(leftScreen.x, leftScreen.y, dx / dirLen, dy / dirLen, dist / 0.05);
+          }
+        }
+
+        if (this.previousRight) {
+          const dx = right.x - this.previousRight.x;
+          const dy = right.y - this.previousRight.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist > this.movementThreshold) {
+            const dirLen = Math.sqrt(dx * dx + dy * dy) || 1;
+            this.spawnBeam(rightScreen.x, rightScreen.y, dx / dirLen, dy / dirLen, dist / 0.05);
+          }
+        }
+
+        this.previousLeft = left;
+        this.previousRight = right;
+
+        this.beams = this.beams.filter(beam => beam.update());
+      }
+
+      toScreen(normalized, videoWidth, videoHeight) {
+        const targetAspect = 4 / 3;
+        const windowAspect = displayCanvas.width / displayCanvas.height;
+        let drawWidth, drawHeight, offsetX, offsetY;
+
+        if (windowAspect > targetAspect) {
+          drawHeight = displayCanvas.height;
+          drawWidth = drawHeight * targetAspect;
+          offsetX = (displayCanvas.width - drawWidth) / 2;
+          offsetY = 0;
+        } else {
+          drawWidth = displayCanvas.width;
+          drawHeight = drawWidth / targetAspect;
+          offsetX = 0;
+          offsetY = (displayCanvas.height - drawHeight) / 2;
+        }
+
+        const scaleX = drawWidth / videoWidth;
+        const scaleY = drawHeight / videoHeight;
+
+        return {
+          x: offsetX + normalized.x * videoWidth * scaleX,
+          y: offsetY + normalized.y * videoHeight * scaleY
+        };
+      }
+
+      spawnBeam(x, y, dirX, dirY, intensity) {
+        intensity = Math.min(1.0, Math.max(0.2, intensity));
+        this.beams.push(new LaserBeam(x, y, dirX, dirY, intensity));
+      }
+
+      render(ctx) {
+        for (const beam of this.beams) {
+          beam.render(ctx);
+        }
+      }
+    }
+
+    class GlitchEngine {
+      constructor(width, height) {
+        this.width = width;
+        this.height = height;
+        this.flickerCounter = 0;
+        this.nextFlicker = Math.floor(Math.random() * 4) + 2; // 2-6 frames
+        this.flickerAmount = 1.0;
+      }
+
+      applyScanLines(data) {
+        for (let y = 0; y < this.height; y += 2) {
+          const rowStart = y * this.width * 4;
+          for (let x = 0; x < this.width; x++) {
+            const idx = rowStart + x * 4;
+            data[idx] = 0;
+            data[idx + 1] = 0;
+            data[idx + 2] = 0;
+          }
+        }
+      }
+
+      applyChromaticAberration(imageData) {
+        const data = imageData.data;
+        const width = this.width;
+        const height = this.height;
+        const shift = 2;
+        const newData = new Uint8ClampedArray(data);
+
+        for (let y = 0; y < height; y++) {
+          for (let x = 0; x < width; x++) {
+            const idx = (y * width + x) * 4;
+
+            // Red shift right
+            const rX = Math.min(width - 1, x + shift);
+            const rIdx = (y * width + rX) * 4;
+            newData[idx] = data[rIdx];
+
+            // Blue shift left
+            const bX = Math.max(0, x - shift);
+            const bIdx = (y * width + bX) * 4;
+            newData[idx + 2] = data[bIdx];
+
+            // Green stays
+            newData[idx + 1] = data[idx + 1];
+          }
+        }
+
+        data.set(newData);
+      }
+
+      applyNoise(data) {
+        const totalPixels = this.width * this.height;
+        const noiseCount = Math.floor(totalPixels * 0.02); // 2% noise
+
+        for (let i = 0; i < noiseCount; i++) {
+          const idx = Math.floor(Math.random() * totalPixels) * 4;
+          const isPurple = Math.random() > 0.3;
+          if (isPurple) {
+            data[idx] = 150 + Math.floor(Math.random() * 105);     // R
+            data[idx + 1] = 50 + Math.floor(Math.random() * 50);   // G
+            data[idx + 2] = 200 + Math.floor(Math.random() * 55);  // B
+          } else {
+            data[idx] = 0;
+            data[idx + 1] = 0;
+            data[idx + 2] = 0;
+          }
+        }
+      }
+
+      applyBlockDistortion(imageData) {
+        const data = imageData.data;
+        const width = this.width;
+        const height = this.height;
+        const blockSize = 16;
+        const newData = new Uint8ClampedArray(data);
+
+        for (let by = 0; by < height; by += blockSize) {
+          for (let bx = 0; bx < width; bx += blockSize) {
+            if (Math.random() > 0.92) { // ~8% of blocks affected
+              const shift = Math.floor(Math.random() * 9) - 4; // -4 to +4
+
+              for (let y = 0; y < blockSize; y++) {
+                for (let x = 0; x < blockSize; x++) {
+                  const srcY = by + y;
+                  const srcX = bx + x;
+                  const dstX = Math.max(0, Math.min(width - 1, srcX + shift));
+                  const dstY = srcY;
+
+                  if (srcY < height && dstY < height) {
+                    const srcIdx = (srcY * width + srcX) * 4;
+                    const dstIdx = (dstY * width + dstX) * 4;
+                    newData[dstIdx] = data[srcIdx];
+                    newData[dstIdx + 1] = data[srcIdx + 1];
+                    newData[dstIdx + 2] = data[srcIdx + 2];
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        data.set(newData);
+      }
+
+      applyFlicker(data) {
+        this.flickerCounter++;
+        if (this.flickerCounter >= this.nextFlicker) {
+          this.flickerAmount = 0.9 + Math.random() * 0.2; // 0.9 to 1.1
+          this.flickerCounter = 0;
+          this.nextFlicker = Math.floor(Math.random() * 4) + 2;
+        }
+
+        for (let i = 0; i < data.length; i += 4) {
+          data[i] = Math.min(255, Math.floor(data[i] * this.flickerAmount));
+          data[i + 1] = Math.min(255, Math.floor(data[i + 1] * this.flickerAmount));
+          data[i + 2] = Math.min(255, Math.floor(data[i + 2] * this.flickerAmount));
+        }
+      }
+
+      process(imageData) {
+        const data = imageData.data;
+        this.applyScanLines(data);
+        this.applyChromaticAberration(imageData);
+        this.applyNoise(data);
+        this.applyBlockDistortion(imageData);
+        this.applyFlicker(data);
+      }
+    }
+
+    class MotionDetector {
+      constructor(width, height) {
+        this.width = width;
+        this.height = height;
+        this.previousFrame = null;
+        this.motionThreshold = 30;
+        this.subsample = 4; // Check every 4th pixel for performance
+      }
+
+      detect(imageData) {
+        const data = imageData.data;
+        const totalPixels = this.width * this.height;
+        const motionMask = new Uint8Array(totalPixels); // 0 = no motion, 1 = motion
+
+        if (!this.previousFrame) {
+          this.previousFrame = new Uint8ClampedArray(data);
+          return motionMask; // No motion on first frame
+        }
+
+        for (let i = 0; i < data.length; i += 4 * this.subsample) {
+          const pixelIdx = i / 4;
+          const rDiff = Math.abs(data[i] - this.previousFrame[i]);
+          const gDiff = Math.abs(data[i + 1] - this.previousFrame[i + 1]);
+          const bDiff = Math.abs(data[i + 2] - this.previousFrame[i + 2]);
+
+          if (rDiff > this.motionThreshold || gDiff > this.motionThreshold || bDiff > this.motionThreshold) {
+            motionMask[pixelIdx] = 1;
+          }
+        }
+
+        // Update previous frame
+        this.previousFrame.set(data);
+
+        return motionMask;
+      }
+    }
+
+    class MotionTrailRenderer {
+      constructor() {
+        this.alphas = [0.6, 0.4, 0.2, 0.1]; // Decay for frame-1, frame-2, frame-3, frame-4
+      }
+
+      render(currentImageData, frameBuffer, motionMask) {
+        const data = currentImageData.data;
+        const width = currentImageData.width;
+        const height = currentImageData.height;
+
+        // We need at least 2 frames in buffer to render trails
+        if (frameBuffer.length < 2) return;
+
+        // Apply trails from older frames
+        for (let f = 1; f < Math.min(frameBuffer.length, this.alphas.length + 1); f++) {
+          const alpha = this.alphas[f - 1];
+          const oldData = frameBuffer[f].data;
+
+          for (let i = 0; i < data.length; i += 4) {
+            const pixelIdx = i / 4;
+            if (motionMask[pixelIdx]) {
+              // Blend old frame with current using alpha
+              data[i] = Math.min(255, data[i] + oldData[i] * alpha);
+              data[i + 1] = Math.min(255, data[i + 1] + oldData[i + 1] * alpha);
+              data[i + 2] = Math.min(255, data[i + 2] + oldData[i + 2] * alpha);
+            }
+          }
+        }
+      }
+    }
+
+    class MotionDarkPurple {
+      constructor(width, height) {
+        this.width = width;
+        this.height = height;
+        this.previousOriginalFrame = null;
+      }
+
+      process(imageData, currentOriginalData) {
+        const data = imageData.data;
+        const totalPixels = this.width * this.height;
+
+        if (!this.previousOriginalFrame) {
+          this.previousOriginalFrame = new Uint8ClampedArray(currentOriginalData);
+          return;
+        }
+
+        for (let i = 0; i < totalPixels; i++) {
+          const idx = i * 4;
+
+          // Compare ORIGINAL frames (before purple tint) for real motion
+          const rDiff = Math.abs(currentOriginalData[idx] - this.previousOriginalFrame[idx]);
+          const gDiff = Math.abs(currentOriginalData[idx + 1] - this.previousOriginalFrame[idx + 1]);
+          const bDiff = Math.abs(currentOriginalData[idx + 2] - this.previousOriginalFrame[idx + 2]);
+          const motionStrength = (rDiff + gDiff + bDiff) / (255 * 3);
+
+          const curve = Math.min(1.0, motionStrength * 3.0);
+
+          if (curve > 0.05) {
+            const darkR = data[idx] * 0.02;
+            const darkG = data[idx + 1] * 0.0;
+            const darkB = data[idx + 2] * 0.06;
+
+            data[idx] = data[idx] + (darkR - data[idx]) * curve;
+            data[idx + 1] = data[idx + 1] + (darkG - data[idx + 1]) * curve;
+            data[idx + 2] = data[idx + 2] + (darkB - data[idx + 2]) * curve;
+          }
+        }
+
+        this.previousOriginalFrame.set(currentOriginalData);
+      }
+    }
+
+    function processFrame(timestamp) {
+      if (!isRunning) return;
+
+      requestAnimationFrame(processFrame);
+
+      const elapsed = timestamp - lastFrameTime;
+      if (elapsed < FRAME_INTERVAL) return;
+      lastFrameTime = timestamp - (elapsed % FRAME_INTERVAL);
+
+      frameCount++;
+      if (frameCount % 4 === 0) {
+        faceMesh.send({image: videoEl});
+      }
+
+      // Draw current video frame to offscreen canvas
+      offscreenCtx.drawImage(videoEl, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+
+      // Get pixel data
+      const imageData = offscreenCtx.getImageData(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+      const data = imageData.data;
+
+      // Save original frame BEFORE any effects (for real motion detection)
+      const originalData = new Uint8ClampedArray(data);
+
+      // Apply purple tint
+      applyPurpleTint(imageData);
+
+      // Apply motion dark purple (uses original frames for motion comparison)
+      if (!window.motionDarkPurple) {
+        window.motionDarkPurple = new MotionDarkPurple(offscreenCanvas.width, offscreenCanvas.height);
+      }
+      window.motionDarkPurple.process(imageData, originalData);
+
+      // Apply glitch effects
+      if (!window.glitchEngine) {
+        window.glitchEngine = new GlitchEngine(offscreenCanvas.width, offscreenCanvas.height);
+      }
+      window.glitchEngine.process(imageData);
+
+      // Detect motion
+      if (!window.motionDetector) {
+        window.motionDetector = new MotionDetector(offscreenCanvas.width, offscreenCanvas.height);
+      }
+      const motionMask = window.motionDetector.detect(imageData);
+
+      // Apply motion trails
+      if (!window.motionTrailRenderer) {
+        window.motionTrailRenderer = new MotionTrailRenderer();
+      }
+      window.motionTrailRenderer.render(imageData, frameBuffer, motionMask);
+
+      // Draw frame to display
+      updateFrameBuffer(imageData);
+      // Put modified pixels back into offscreen canvas before drawing
+      offscreenCtx.putImageData(imageData, 0, 0);
+      drawToDisplay();
+
+      // Update and render laser eyes
+      if (!window.laserEyes) {
+        window.laserEyes = new LaserEyes();
+      }
+      if (window.latestFaceLandmarks) {
+        window.laserEyes.update(window.latestFaceLandmarks, videoCapture.width, videoCapture.height);
+      }
+      window.laserEyes.render(displayCtx);
+
+      checkPerformance();
+    }
+
+    function drawToDisplay() {
+      // Clear display
+      displayCtx.fillStyle = '#000';
+      displayCtx.fillRect(0, 0, displayCanvas.width, displayCanvas.height);
+
+      // Calculate letterbox dimensions (4:3 aspect ratio)
+      const targetAspect = 4 / 3;
+      const windowAspect = displayCanvas.width / displayCanvas.height;
+      let drawWidth, drawHeight, offsetX, offsetY;
+
+      if (windowAspect > targetAspect) {
+        drawHeight = displayCanvas.height;
+        drawWidth = drawHeight * targetAspect;
+        offsetX = (displayCanvas.width - drawWidth) / 2;
+        offsetY = 0;
+      } else {
+        drawWidth = displayCanvas.width;
+        drawHeight = drawWidth / targetAspect;
+        offsetX = 0;
+        offsetY = (displayCanvas.height - drawHeight) / 2;
+      }
+
+      displayCtx.drawImage(offscreenCanvas, offsetX, offsetY, drawWidth, drawHeight);
+    }
+
+    // Override onSuccess to start the loop
+    const originalOnSuccess = videoCapture.onSuccess;
+    videoCapture.onSuccess = () => {
+      originalOnSuccess();
+      const w = videoCapture.width;
+      const h = videoCapture.height;
+      initOffscreen(w, h);
+      isRunning = true;
+      lastFrameTime = performance.now();
+      requestAnimationFrame(processFrame);
+    };
+
+// UI / UX
+const infoOverlay = document.getElementById('info-overlay');
+let infoVisible = false;
+
+function toggleInfo() {
+  infoVisible = !infoVisible;
+  infoOverlay.style.display = infoVisible ? 'block' : 'none';
+  if (infoVisible) {
+    displayCanvas.style.cursor = 'default';
+    setTimeout(() => {
+      if (infoVisible) toggleInfo();
+    }, 3000);
+  } else {
+    displayCanvas.style.cursor = 'none';
+  }
+}
+
+displayCanvas.addEventListener('click', toggleInfo);
+
+// Performance monitoring
+let perfFrameCount = 0;
+let perfLastTime = performance.now();
+let currentResolution = { width: 640, height: 480 };
+
+function checkPerformance() {
+  perfFrameCount++;
+  const now = performance.now();
+  if (now - perfLastTime >= 1000) {
+    const fps = perfFrameCount;
+    perfFrameCount = 0;
+    perfLastTime = now;
+
+    if (fps < 15 && currentResolution.width === 640) {
+      // Downgrade to 320x240
+      currentResolution = { width: 320, height: 240 };
+      initOffscreen(320, 240);
+      window.glitchEngine = new GlitchEngine(320, 240);
+      window.motionDetector = new MotionDetector(320, 240);
+      console.log('Performance low, downgraded to 320x240');
+      // Show brief toast (optional)
+      infoOverlay.textContent = 'Low performance - downscaled';
+      infoOverlay.style.display = 'block';
+      setTimeout(() => { if (!infoVisible) infoOverlay.style.display = 'none'; }, 2000);
+    }
+  }
+}
+  </script>
+</body>
+</html>
